@@ -19,7 +19,7 @@
 - `web/src/common.tsx`: API 呼び出し、型、ヘッダー、状態表示など共通部品。機器タイプごとの操作ボタンは `deviceActions()` で決める。
 - `web/src/schedule.tsx`: スケジュールページ（`#/schedule`）。スケジュールと外出予定の表、追加・編集フォーム。
 - `web/scheduler.py`: スケジュールの判定（日付条件・翌日にまたがる時間・外出予定・祝日は `jpholiday`）と、毎分の実行ループ。
-- `web/schedules.json` / `web/schedule_state.json`: スケジュールと外出予定、最終実行の記録（Git 管理外）。
+- `web/schedules.json` / `web/schedule_state.json`: スケジュールと外出予定、最終実行の記録（Git 管理外）。操作は `startActions` / `endActions`（リスト）で持ち、順に実行する（1 つ失敗しても残りは実行する）。古い形式の `startAction` / `endAction` は `scheduler.normalize_schedule` が読み替える（ファイルは次の保存で新しい形式になる）。`dayMode: once` は `date` の日の `start` に 1 回だけ実行するもので、終了時刻と除外条件は使わない。実行後も行は残す。
 - `web/layout.json`: レイアウトページの配置（`{"layouts": [{"id", "name", "widgets"}]}`、Git 管理外。画面の編集内容が自動保存される。旧形式の `{"widgets"}` は 1 つ目のレイアウトとして読む）。
 - `mcp_server/server.py`: AI 向けの MCP サーバー（Streamable HTTP）。`mcp_server/switchbot-home-mcp.service` が systemd ユニット。
 - `mcp_token.py` / `mcp_token`: MCP のコネクタ URL のトークン（`mcp_token` は Git 管理外）。画面は `web/src/mcp.tsx`、API は `/api/mcp-token`。

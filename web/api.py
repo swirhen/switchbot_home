@@ -10,8 +10,9 @@ import threading
 import time
 from typing import Any, Literal
 from collections import deque
+import datetime
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from switchbot_client import SwitchBotClient, SwitchBotError, load_config
 from mcp_token import generate_token, token_info
@@ -105,6 +106,7 @@ class LayoutUpdate(BaseModel):
 
 
 HM = r'^([01]\d|2[0-3]):[0-5]\d$'
+DATE = r'^\d{4}-\d{2}-\d{2}$'
 DATETIME = r'^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$'
 
 
@@ -118,14 +120,37 @@ class Schedule(BaseModel):
     id: str
     name: str = ''
     enabled: bool = True
-    dayMode: Literal['everyday', 'weekday', 'holiday', 'days'] = 'everyday'
+    dayMode: Literal['everyday', 'weekday', 'holiday', 'days', 'once'] = 'everyday'
     weekdays: list[int] = []
+    # dayMode が once のときの実行日
+    date: str | None = Field(default=None, pattern=DATE)
     excludeMode: Literal['none', 'weekday', 'holiday', 'days'] = 'none'
     excludeWeekdays: list[int] = []
     start: str = Field(pattern=HM)
     end: str | None = Field(default=None, pattern=HM)
-    startAction: ScheduleAction | None = None
-    endAction: ScheduleAction | None = None
+    startActions: list[ScheduleAction] = []
+    endActions: list[ScheduleAction] = []
+
+    @model_validator(mode='before')
+    @classmethod
+    def read_legacy_actions(cls, data: Any):
+        # 開いたままの古い画面が startAction / endAction で保存してきても受け取る
+        return sched.normalize_schedule(data) if isinstance(data, dict) else data
+
+    @model_validator(mode='after')
+    def check_once(self):
+        if self.dayMode != 'once':
+            return self
+        try:
+            datetime.date.fromisoformat(self.date or '')
+        except ValueError:
+            raise ValueError('1回だけのスケジュールには正しい実行日（date）が必要です') from None
+        # 1回だけのものは開始時の操作だけを実行する
+        self.end = None
+        self.endActions = []
+        self.excludeMode = 'none'
+        self.excludeWeekdays = []
+        return self
 
 
 class Outing(BaseModel):

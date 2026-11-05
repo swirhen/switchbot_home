@@ -708,6 +708,19 @@ input.switch:checked::after {
 .form .target-list small {
   margin-left: 6px;
 }
+/* スケジュールの操作の行（プルダウンと削除ボタン） */
+.action-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.action-row select {
+  flex: 1;
+  min-width: 0;
+}
+.action-row button.icon {
+  margin-left: 0;
+}
 .form .time-row {
   display: flex;
   flex-wrap: wrap;

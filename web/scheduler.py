@@ -1,8 +1,9 @@
 """スケジュールと外出予定の判定・実行。
 
-スケジュールは「日付条件（毎日・平日・休日・曜日指定）」と「開始時刻（と終了時刻）」で決まり、
-開始時刻・終了時刻にそれぞれの操作を実行する。終了時刻が開始時刻以前なら翌日の時刻として扱う
+スケジュールは「日付条件（毎日・平日・休日・曜日指定・1回だけ）」と「開始時刻（と終了時刻）」で決まり、
+開始時刻・終了時刻にそれぞれの操作（複数可、順に実行）を実行する。終了時刻が開始時刻以前なら翌日の時刻として扱う
 （例: 10:00-翌2:00 の終了は、開始した日の翌日 2:00。日付条件は開始した日で判定する）。
+1回だけ（dayMode: once）は date の日の開始時刻に一度だけ実行する。終了時刻と除外条件は使わない。
 外出予定の期間中は、対象のスケジュールを実行しない。
 """
 from pathlib import Path
@@ -40,9 +41,18 @@ def write_json(path: Path, value):
     temporary.replace(path)
 
 
+def normalize_schedule(schedule: dict) -> dict:
+    """操作を 1 つだけ持っていたころの形式（startAction / endAction）を、リストに読み替える。"""
+    normalized = dict(schedule)
+    for edge in ('start', 'end'):
+        legacy = normalized.pop(f'{edge}Action', None)
+        normalized.setdefault(f'{edge}Actions', [legacy] if legacy else [])
+    return normalized
+
+
 def load_data() -> dict:
     data = read_json(DATA_FILE, {})
-    return {'schedules': data.get('schedules', []), 'outings': data.get('outings', [])}
+    return {'schedules': [normalize_schedule(s) for s in data.get('schedules', [])], 'outings': data.get('outings', [])}
 
 
 def save_data(data: dict):
@@ -73,6 +83,8 @@ def mode_matches(mode: str, weekdays: list[int], day: date) -> bool:
 
 
 def day_matches(schedule: dict, day: date) -> bool:
+    if schedule.get('dayMode') == 'once':
+        return day.isoformat() == schedule.get('date')
     # 日付条件に当てはまり、除外条件（平日・休日・曜日指定）に当てはまらない日に実行する
     if not mode_matches(schedule.get('dayMode', 'everyday'), schedule.get('weekdays', []), day):
         return False
@@ -122,8 +134,10 @@ def next_run(schedule: dict, now: datetime, outings: list[dict]) -> dict | None:
     if not schedule.get('enabled', True):
         return None
     candidates = []
-    for offset in range(-1, NEXT_RUN_DAYS + 1):
-        day = now.date() + timedelta(days=offset)
+    # 1回だけのものは、遠い先の日付でも分かるようにその日だけを調べる
+    days = ([date.fromisoformat(schedule['date'])] if schedule.get('dayMode') == 'once'
+            else [now.date() + timedelta(days=offset) for offset in range(-1, NEXT_RUN_DAYS + 1)])
+    for day in days:
         if not day_matches(schedule, day):
             continue
         for edge, when in occurrences(schedule, day):
@@ -183,18 +197,26 @@ class Scheduler:
             if not schedule.get('enabled', True):
                 continue
             for edge in events_at(schedule, at):
-                action = schedule.get('startAction' if edge == 'start' else 'endAction')
-                if not action:
+                actions = schedule.get('startActions' if edge == 'start' else 'endActions')
+                if not actions:
                     continue
                 outing = suppressing_outing(schedule, at, data['outings'])
                 if outing:
                     self.record(schedule['id'], at, edge, 'skipped', f"外出予定「{outing.get('name', '')}」のため実行しませんでした")
                     continue
-                try:
-                    self.execute(action)
+                errors = []
+                for action in actions:
+                    try:
+                        self.execute(action)
+                    except Exception as e:  # noqa: BLE001 - 1件の失敗で他の操作・スケジュールを止めない
+                        errors.append(str(getattr(e, 'detail', e)))
+                if not errors:
                     self.record(schedule['id'], at, edge, 'ok')
-                except Exception as e:  # noqa: BLE001 - 1件の失敗で他のスケジュールを止めない
-                    self.record(schedule['id'], at, edge, 'error', str(getattr(e, 'detail', e)))
+                    continue
+                message = ' / '.join(errors)
+                if len(actions) > 1:
+                    message = f'{len(actions)} 件中 {len(errors)} 件失敗: {message}'
+                self.record(schedule['id'], at, edge, 'error', message)
         with self.state_lock:
             state = load_state()
             state['lastProcessed'] = at.isoformat(timespec='minutes')

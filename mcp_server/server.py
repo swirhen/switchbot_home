@@ -24,8 +24,10 @@ claude.ai のカスタムコネクタなどは認証ヘッダーを付けられ�
   SWITCHBOT_HOME_MCP_TOKEN_FILE  トークンのファイル（省略時はリポジトリ直下の mcp_token）
   SWITCHBOT_HOME_API             Web API の URL（省略時は http://127.0.0.1:8002/api）
 """
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
+from zoneinfo import ZoneInfo
 import asyncio
 import hashlib
 import hmac
@@ -194,8 +196,9 @@ def check_unlock(device: dict, command: str):
 # スケジュール・外出予定
 # ------------------------------------------------------------
 HM = r'^([01]\d|2[0-3]):[0-5]\d$'
+DATE = r'^\d{4}-\d{2}-\d{2}$'
 DATETIME = r'^\d{4}-\d{2}-\d{2}T([01]\d|2[0-3]):[0-5]\d$'
-DayMode = Literal['everyday', 'weekday', 'holiday', 'days']
+DayMode = Literal['everyday', 'weekday', 'holiday', 'days', 'once']
 ExcludeMode = Literal['none', 'weekday', 'holiday', 'days']
 Weekdays = Annotated[list[Annotated[int, Field(ge=0, le=6)]], Field(description='曜日の番号（0=月 1=火 … 5=土 6=日）')]
 
@@ -210,29 +213,33 @@ class Action(BaseModel):
 class ScheduleInput(BaseModel):
     name: str = ''
     enabled: bool = True
-    dayMode: Annotated[DayMode, Field(description='実行する日: everyday = 毎日 / weekday = 平日 / holiday = 土日祝 / days = 曜日指定')] = 'everyday'
+    dayMode: Annotated[DayMode, Field(description=(
+        '実行する日: everyday = 毎日 / weekday = 平日 / holiday = 土日祝 / days = 曜日指定 / '
+        'once = date の日の start に 1 回だけ（end・endActions・除外は使えない）'))] = 'everyday'
     weekdays: Annotated[Weekdays, Field(description='dayMode が days のときの曜日（0=月 … 6=日）')] = []
+    date: Annotated[str | None, Field(pattern=DATE, description='dayMode が once のときの実行日 YYYY-MM-DD（日本時間）')] = None
     excludeMode: Annotated[ExcludeMode, Field(description='除外する日（dayMode に当てはまってもこの日は実行しない）。none = 除外なし')] = 'none'
     excludeWeekdays: Annotated[Weekdays, Field(description='excludeMode が days のときの曜日')] = []
     start: Annotated[str, Field(pattern=HM, description='開始時刻 HH:MM（24 時間制）')]
     end: Annotated[str | None, Field(pattern=HM, description=(
         '終了時刻 HH:MM（省略で終了なし）。開始時刻以前なら翌日の時刻（例: 22:00 開始・02:00 終了は翌 2:00）'))] = None
-    startAction: Annotated[Action | None, Field(description='開始時刻に行う操作')] = None
-    endAction: Annotated[Action | None, Field(description='終了時刻に行う操作（end が必要）')] = None
+    startActions: Annotated[list[Action], Field(description='開始時刻に行う操作（複数なら順に実行）')] = []
+    endActions: Annotated[list[Action], Field(description='終了時刻に行う操作（複数なら順に実行。end が必要）')] = []
 
 
 class SchedulePatch(BaseModel):
-    """変える項目だけ指定する。null を指定すると、end・startAction・endAction は消す"""
+    """変える項目だけ指定する。end は null で消す。startActions・endActions は指定したリストに置き換える（[] か null で消す）"""
     name: str | None = None
     enabled: bool | None = None
     dayMode: DayMode | None = None
     weekdays: Weekdays | None = None
+    date: Annotated[str | None, Field(pattern=DATE, description='dayMode が once のときの実行日 YYYY-MM-DD')] = None
     excludeMode: ExcludeMode | None = None
     excludeWeekdays: Weekdays | None = None
     start: Annotated[str | None, Field(pattern=HM)] = None
-    end: Annotated[str | None, Field(pattern=HM, description='null で終了なしにする（endAction も消す）')] = None
-    startAction: Annotated[Action | None, Field(description='null で開始時の操作を消す')] = None
-    endAction: Annotated[Action | None, Field(description='null で終了時の操作を消す')] = None
+    end: Annotated[str | None, Field(pattern=HM, description='null で終了なしにする（endActions も消す）')] = None
+    startActions: Annotated[list[Action] | None, Field(description='開始時の操作を、このリストに置き換える')] = None
+    endActions: Annotated[list[Action] | None, Field(description='終了時の操作を、このリストに置き換える')] = None
 
 
 class OutingInput(BaseModel):
@@ -272,15 +279,23 @@ async def to_action(action: Action, devices: list[dict], scenes: list[dict]) -> 
     return {'kind': 'device', 'targetId': device['id'], 'command': command}
 
 
-def check_schedule(s: dict):
+def check_schedule(s: dict, check_future: bool = True):
+    if s['dayMode'] == 'once':
+        if not s.get('date'):
+            raise ToolError('dayMode が once のときは date（実行日）を指定する')
+        if s['end'] or s['endActions']:
+            raise ToolError('dayMode が once のときは end・endActions は使えない（開始時に 1 回だけ実行する）')
+        now = datetime.now(ZoneInfo('Asia/Tokyo')).strftime('%Y-%m-%dT%H:%M')
+        if check_future and f"{s['date']}T{s['start']}" <= now:
+            raise ToolError(f"実行日時（{s['date']} {s['start']}）がすでに過ぎている")
     if s['dayMode'] == 'days' and not s['weekdays']:
         raise ToolError('dayMode が days のときは weekdays を 1 つ以上指定する')
     if s['excludeMode'] == 'days' and not s['excludeWeekdays']:
         raise ToolError('excludeMode が days のときは excludeWeekdays を 1 つ以上指定する')
-    if s['endAction'] and not s['end']:
-        raise ToolError('endAction を付けるときは end（終了時刻）も指定する')
-    if not s['startAction'] and not s['endAction']:
-        raise ToolError('startAction か endAction の少なくとも一方を指定する')
+    if s['endActions'] and not s['end']:
+        raise ToolError('endActions を付けるときは end（終了時刻）も指定する')
+    if not s['startActions'] and not s['endActions']:
+        raise ToolError('startActions か endActions の少なくとも一方を指定する')
 
 
 def check_outing(o: dict):
@@ -320,11 +335,11 @@ async def schedules_view(payload: dict) -> dict:
     schedule_names = {s['id']: s.get('name', '') for s in payload['schedules']}
 
     def action_view(action):
-        if not action:
-            return None
         return {**action, 'targetName': names.get(action['targetId'], '（見つからない機器・シーン）')}
 
-    def days(mode, weekdays):
+    def days(mode, weekdays, day=None):
+        if mode == 'once':
+            return f'{day} のみ'
         if mode == 'days':
             return '・'.join(WEEKDAY_NAMES[i] for i in sorted(weekdays))
         return DAY_MODE_NAMES[mode]
@@ -334,13 +349,14 @@ async def schedules_view(payload: dict) -> dict:
         exclude = s.get('excludeMode', 'none')
         schedules.append({
             'id': s['id'], 'name': s.get('name', ''), 'enabled': s.get('enabled', True),
-            'days': days(s.get('dayMode', 'everyday'), s.get('weekdays', [])),
+            'days': days(s.get('dayMode', 'everyday'), s.get('weekdays', []), s.get('date')),
             'excludeDays': days(exclude, s.get('excludeWeekdays', [])) if exclude != 'none' else None,
-            'dayMode': s.get('dayMode', 'everyday'), 'weekdays': s.get('weekdays', []),
+            'dayMode': s.get('dayMode', 'everyday'), 'weekdays': s.get('weekdays', []), 'date': s.get('date'),
             'excludeMode': exclude, 'excludeWeekdays': s.get('excludeWeekdays', []),
             'start': s['start'], 'end': s.get('end'),
             'endsNextDay': bool(s.get('end')) and s['end'] <= s['start'],
-            'startAction': action_view(s.get('startAction')), 'endAction': action_view(s.get('endAction')),
+            'startActions': [action_view(a) for a in s.get('startActions', [])],
+            'endActions': [action_view(a) for a in s.get('endActions', [])],
             'nextRun': payload['nextRuns'].get(s['id']), 'lastRun': payload['lastRuns'].get(s['id']),
         })
     outings = [{
@@ -457,8 +473,9 @@ async def get_schedules() -> dict:
     """スケジュールと外出予定を返す。
 
     スケジュールは、日付条件（days）に当てはまり除外条件（excludeDays）に当てはまらない日の start に
-    startAction、end に endAction を実行する（日本時間）。endsNextDay が true なら終了は翌日の時刻で、
-    日付条件は開始した日で判定する。休日は土日と祝日。nextRun は次に実行する日時、lastRun は最後の実行結果。
+    startActions、end に endActions を順に実行する（日本時間）。endsNextDay が true なら終了は翌日の時刻で、
+    日付条件は開始した日で判定する。dayMode が once のものは date の日の start に 1 回だけ実行する。
+    休日は土日と祝日。nextRun は次に実行する日時（過ぎた once は null）、lastRun は最後の実行結果。
     外出予定（outings）の期間中は、対象のスケジュール（allTargets が true ならすべて、false なら targetIds）を実行しない。"""
     return await schedules_view(await call_api('GET', '/schedules'))
 
@@ -469,10 +486,8 @@ async def add_schedule(schedule: ScheduleInput) -> dict:
     async def change(data, devices, scenes):
         new = schedule.model_dump()
         new['id'] = str(uuid.uuid4())
-        for key in ('startAction', 'endAction'):
-            action = getattr(schedule, key)
-            if action:
-                new[key] = await to_action(action, devices, scenes)
+        for key in ('startActions', 'endActions'):
+            new[key] = [await to_action(action, devices, scenes) for action in getattr(schedule, key)]
         check_schedule(new)
         data['schedules'].append(new)
         return {'added': new['id']}
@@ -490,22 +505,25 @@ async def update_schedule(
     async def change(data, devices, scenes):
         current = find(data['schedules'], schedule, 'スケジュール')
         new = {**current}
-        for key in given - {'startAction', 'endAction'}:
+        for key in given - {'startActions', 'endActions'}:
             value = getattr(changes, key)
             if value is not None or key == 'end':
                 new[key] = value
         if 'end' in given and changes.end is None:
             # 終了なしにしたら、終了時の操作も消す
-            new['endAction'] = None
-        for key in given & {'startAction', 'endAction'}:
-            action = getattr(changes, key)
-            new[key] = await to_action(action, devices, scenes) if action else None
+            new['endActions'] = []
+        for key in given & {'startActions', 'endActions'}:
+            new[key] = [await to_action(action, devices, scenes) for action in getattr(changes, key) or []]
         new.setdefault('excludeMode', 'none')
         new.setdefault('excludeWeekdays', [])
-        check_schedule(new)
+        # 1回だけに変えたら、終了時刻と終了時の操作は使わなくなる
+        if new['dayMode'] == 'once' and not given & {'end', 'endActions'}:
+            new['end'] = None
+            new['endActions'] = []
+        check_schedule(new, check_future=bool(given & {'dayMode', 'date', 'start'}))
         data['schedules'][data['schedules'].index(current)] = new
         return {'updated': new['id']}
-    return await edit_schedules(change, needs_targets=bool(given & {'startAction', 'endAction'}))
+    return await edit_schedules(change, needs_targets=bool(given & {'startActions', 'endActions'}))
 
 
 @server.tool(title='スケジュールを削除する', annotations=DESTRUCTIVE)

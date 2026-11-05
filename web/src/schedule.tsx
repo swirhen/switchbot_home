@@ -1,9 +1,9 @@
 import React from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Pencil, Plus, Trash2 } from 'lucide-react'
+import { Pencil, Plus, Trash2, X } from 'lucide-react'
 import { Device, DevicesResponse, Header, Modal, Scene, UnauthorizedError, api, deviceActions, errorMessage, useToast } from './common'
 
-type DayMode = 'everyday' | 'weekday' | 'holiday' | 'days'
+type DayMode = 'everyday' | 'weekday' | 'holiday' | 'days' | 'once'
 
 type ExcludeMode = 'none' | 'weekday' | 'holiday' | 'days'
 
@@ -15,13 +15,15 @@ type Schedule = {
 	enabled: boolean
 	dayMode: DayMode
 	weekdays: number[]
+	// dayMode が once のときの実行日（YYYY-MM-DD）
+	date?: string | null
 	// 以前に保存したスケジュールには無いので省略可（無ければ除外なし）
 	excludeMode?: ExcludeMode
 	excludeWeekdays?: number[]
 	start: string
 	end: string | null
-	startAction: ScheduleAction | null
-	endAction: ScheduleAction | null
+	startActions: ScheduleAction[]
+	endActions: ScheduleAction[]
 }
 
 type Outing = {
@@ -51,7 +53,7 @@ type SchedulesResponse = ScheduleData & {
 }
 
 const WEEKDAYS = ['月', '火', '水', '木', '金', '土', '日']
-const DAY_MODES: [DayMode, string][] = [['everyday', '毎日'], ['weekday', '平日'], ['holiday', '休日（土日祝）'], ['days', '曜日指定']]
+const DAY_MODES: [DayMode, string][] = [['everyday', '毎日'], ['weekday', '平日'], ['holiday', '休日（土日祝）'], ['days', '曜日指定'], ['once', '1回だけ']]
 const EXCLUDE_MODES: [ExcludeMode, string][] = [['none', 'なし'], ['weekday', '平日'], ['holiday', '休日（土日祝）'], ['days', '曜日指定']]
 const RESULT_LABELS: Record<LastRun['result'], string> = { ok: '成功', skipped: 'スキップ', error: 'エラー' }
 
@@ -85,6 +87,11 @@ function modeLabel(mode: DayMode | ExcludeMode, weekdays: number[]) {
 }
 
 function dayLabel(s: Schedule) {
+	if (s.dayMode === 'once' && s.date) {
+		const [year, month, day] = s.date.split('-').map(Number)
+		const weekday = WEEKDAYS[(new Date(year, month - 1, day).getDay() + 6) % 7]
+		return `${year}/${month}/${day}(${weekday})のみ`
+	}
 	const base = modeLabel(s.dayMode, s.weekdays)
 	const exclude = s.excludeMode ?? 'none'
 	if (exclude === 'none') return base
@@ -149,6 +156,39 @@ function ActionSelect({ value, onChange, devices, scenes, noneLabel }: {
 	)
 }
 
+// 操作のリスト。行ごとにプルダウンで選び、未選択の行は保存しない
+function ActionList({ legend, actions, onChange, devices, scenes }: {
+	legend: string
+	actions: (ScheduleAction | null)[]
+	onChange: (actions: (ScheduleAction | null)[]) => void
+	devices: Device[]
+	scenes: Scene[]
+}) {
+	return (
+		<fieldset>
+			<legend>{legend}</legend>
+			{actions.map((action, i) => (
+				<div className="action-row" key={i}>
+					<ActionSelect
+						value={action}
+						onChange={a => onChange(actions.map((current, j) => (j === i ? a : current)))}
+						devices={devices}
+						scenes={scenes}
+						noneLabel="選択してください"
+					/>
+					{actions.length > 1 && (
+						<button type="button" className="icon" onClick={() => onChange(actions.filter((_, j) => j !== i))} title="この操作を削除"><X size={14} /></button>
+					)}
+				</div>
+			))}
+			<div><button type="button" className="ghost" onClick={() => onChange([...actions, null])}><Plus size={14} /> 操作を追加</button></div>
+			{actions.length > 1 && <small>上から順に実行します。1つ失敗しても残りは実行します。</small>}
+		</fieldset>
+	)
+}
+
+const actionRows = (actions: ScheduleAction[]): (ScheduleAction | null)[] => (actions.length ? actions : [null])
+
 function ScheduleForm({ initial, isNew, devices, scenes, onSave, onClose }: {
 	initial: Schedule
 	isNew: boolean
@@ -159,21 +199,34 @@ function ScheduleForm({ initial, isNew, devices, scenes, onSave, onClose }: {
 }) {
 	const [draft, setDraft] = React.useState<Schedule>({ excludeMode: 'none', excludeWeekdays: [], ...initial })
 	const [error, setError] = React.useState('')
+	const [startActions, setStartActions] = React.useState(actionRows(initial.startActions))
+	const [endActions, setEndActions] = React.useState(actionRows(initial.endActions))
 	const set = (patch: Partial<Schedule>) => setDraft(d => ({ ...d, ...patch }))
 	const excludeWeekdays = draft.excludeWeekdays ?? []
+	const once = draft.dayMode === 'once'
 
 	const toggle = (list: number[], i: number) => (list.includes(i) ? list.filter(w => w !== i) : [...list, i].sort())
 
 	const submit = (e: React.FormEvent) => {
 		e.preventDefault()
+		const start = startActions.filter(a => a !== null)
+		const end = endActions.filter(a => a !== null)
 		if (!draft.start) return setError('開始時刻を入力してください')
-		if (!draft.startAction) return setError('開始時の操作を選んでください')
+		if (start.length === 0) return setError('開始時の操作を選んでください')
+		if (once) {
+			if (!draft.date) return setError('実行する日を入力してください')
+			// 過ぎた日時の行を、日時を変えずに編集するのは認める
+			const changed = isNew || draft.date !== initial.date || draft.start !== initial.start || initial.dayMode !== 'once'
+			if (changed && `${draft.date}T${draft.start}` <= toLocalInput(new Date())) return setError('実行日時がすでに過ぎています')
+			onSave({ ...draft, name: draft.name.trim(), end: null, excludeMode: 'none', excludeWeekdays: [], startActions: start, endActions: [] })
+			return
+		}
 		if (draft.dayMode === 'days' && draft.weekdays.length === 0) return setError('曜日を1つ以上選んでください')
 		if (draft.excludeMode === 'days' && excludeWeekdays.length === 0) return setError('除外する曜日を1つ以上選んでください')
 		if (!hasRunDay(draft)) return setError('この日付条件と除外の組み合わせでは、実行される日がありません')
-		if (draft.end && !draft.endAction) return setError('終了時刻を入れた場合は、終了時の操作も選んでください')
+		if (draft.end && end.length === 0) return setError('終了時刻を入れた場合は、終了時の操作も選んでください')
 		if (draft.end === draft.start) return setError('開始時刻と終了時刻が同じです')
-		onSave({ ...draft, name: draft.name.trim(), end: draft.end || null, endAction: draft.end ? draft.endAction : null })
+		onSave({ ...draft, name: draft.name.trim(), date: null, end: draft.end || null, startActions: start, endActions: draft.end ? end : [] })
 	}
 
 	return (
@@ -184,9 +237,12 @@ function ScheduleForm({ initial, isNew, devices, scenes, onSave, onClose }: {
 					<legend>日付条件</legend>
 					<div className="radios">
 						{DAY_MODES.map(([key, label]) => (
-							<label key={key}><input type="radio" checked={draft.dayMode === key} onChange={() => set({ dayMode: key })} />{label}</label>
+							<label key={key}><input type="radio" checked={draft.dayMode === key} onChange={() => set({ dayMode: key, date: draft.date ?? toLocalInput(new Date()).slice(0, 10) })} />{label}</label>
 						))}
 					</div>
+					{once && (
+						<label>実行する日<input type="date" value={draft.date ?? ''} onChange={e => set({ date: e.target.value })} onClick={openPicker} required /></label>
+					)}
 					{draft.dayMode === 'days' && (
 						<div className="radios">
 							{WEEKDAYS.map((w, i) => (
@@ -195,7 +251,7 @@ function ScheduleForm({ initial, isNew, devices, scenes, onSave, onClose }: {
 						</div>
 					)}
 				</fieldset>
-				<fieldset>
+				{!once && <fieldset>
 					<legend>除外する日</legend>
 					<div className="radios">
 						{EXCLUDE_MODES.map(([key, label]) => (
@@ -210,24 +266,22 @@ function ScheduleForm({ initial, isNew, devices, scenes, onSave, onClose }: {
 						</div>
 					)}
 					<small>平日は月〜金のうち祝日（振替休日を含む）でない日、休日は土日と祝日です。翌日にまたがる終了は、開始した日で判定します。</small>
-				</fieldset>
+				</fieldset>}
 				<fieldset>
 					<legend>時間条件</legend>
 					<div className="time-row">
-						<label>開始<input type="time" value={draft.start} onChange={e => set({ start: e.target.value })} required /></label>
-						<span>–</span>
-						<label>終了（任意）<input type="time" value={draft.end ?? ''} onChange={e => set({ end: e.target.value || null })} /></label>
-						{endsNextDay(draft) && <span className="next-day">翌日</span>}
-						{draft.end && <button type="button" className="ghost" onClick={() => set({ end: null })}>終了なし</button>}
+						<label>{once ? '実行する時刻' : '開始'}<input type="time" value={draft.start} onChange={e => set({ start: e.target.value })} required /></label>
+						{!once && <>
+							<span>–</span>
+							<label>終了（任意）<input type="time" value={draft.end ?? ''} onChange={e => set({ end: e.target.value || null })} /></label>
+							{endsNextDay(draft) && <span className="next-day">翌日</span>}
+							{draft.end && <button type="button" className="ghost" onClick={() => set({ end: null })}>終了なし</button>}
+						</>}
 					</div>
 				</fieldset>
-				<label>開始時の操作
-					<ActionSelect value={draft.startAction} onChange={a => set({ startAction: a })} devices={devices} scenes={scenes} noneLabel="選択してください" />
-				</label>
-				{draft.end && (
-					<label>終了時の操作
-						<ActionSelect value={draft.endAction} onChange={a => set({ endAction: a })} devices={devices} scenes={scenes} noneLabel="選択してください" />
-					</label>
+				<ActionList legend={once ? '実行する操作' : '開始時の操作'} actions={startActions} onChange={setStartActions} devices={devices} scenes={scenes} />
+				{draft.end && !once && (
+					<ActionList legend="終了時の操作" actions={endActions} onChange={setEndActions} devices={devices} scenes={scenes} />
 				)}
 				{error && <p className="error">{error}</p>}
 				<div className="form-actions">
@@ -393,7 +447,7 @@ export function SchedulePage({ onLogout }: { onLogout: () => void }) {
 	}
 
 	const newSchedule = (): Schedule => ({
-		id: crypto.randomUUID(), name: '', enabled: true, dayMode: 'everyday', weekdays: [], excludeMode: 'none', excludeWeekdays: [], start: '07:00', end: null, startAction: null, endAction: null,
+		id: crypto.randomUUID(), name: '', enabled: true, dayMode: 'everyday', weekdays: [], excludeMode: 'none', excludeWeekdays: [], start: '07:00', end: null, startActions: [], endActions: [],
 	})
 
 	const newOuting = (): Outing => {
@@ -404,14 +458,17 @@ export function SchedulePage({ onLogout }: { onLogout: () => void }) {
 		return { id: crypto.randomUUID(), name: '', enabled: true, start: toLocalInput(start), end: toLocalInput(end), allTargets: true, targetIds: [] }
 	}
 
-	const actionLabel = (a: ScheduleAction | null) => {
-		if (!a) return <span className="muted">—</span>
+	const actionLabel = (a: ScheduleAction) => {
 		if (a.kind === 'scene') return <>シーン「{scenes.find(s => s.id === a.targetId)?.name ?? '（不明）'}」</>
 		const device = devices.find(d => d.id === a.targetId)
 		if (!device) return <span className="error">（不明な機器）</span>
 		const label = deviceActions(device).find(x => x.command === a.command)?.label ?? a.command
 		return <>{device.name} – {label}</>
 	}
+
+	const actionLines = (actions: ScheduleAction[]) => (actions.length
+		? actions.map((a, i) => <div key={i}>{actionLabel(a)}</div>)
+		: <span className="muted">—</span>)
 
 	const runLabel = (run: RunInfo | null | undefined) =>
 		run ? `${formatDateTime(run.at)} ${run.edge === 'start' ? '開始' : '終了'}` : '—'
@@ -459,28 +516,29 @@ export function SchedulePage({ onLogout }: { onLogout: () => void }) {
 						<tbody>
 							{sortedSchedules.map(s => {
 								const last = data?.lastRuns[s.id]
-								const endAction = s.end ? actionLabel(s.endAction) : <span className="muted">—</span>
+								// 1回だけのものは、日時を過ぎたら済んだ行として薄く表示する
+								const finished = s.dayMode === 'once' && `${s.date}T${s.start}` <= now
 								const lastRun = last ? (
 									<span title={last.message}>
 										{runLabel(last)} <span className={last.result === 'ok' ? 'power-on' : last.result === 'error' ? 'error' : 'muted'}>{RESULT_LABELS[last.result]}</span>
 									</span>
 								) : '—'
 								return (
-									<tr key={s.id} className={s.enabled ? '' : 'disabled'}>
+									<tr key={s.id} className={s.enabled && !finished ? '' : 'disabled'}>
 										<td><input type="checkbox" className="switch" checked={s.enabled} onChange={() => toggleSchedule(s)} disabled={saving} aria-label="有効" /></td>
 										<td>{s.name || <span className="muted">（名前なし）</span>}</td>
 										{narrow ? (
 											<>
 												<td><div>{dayLabel(s)}</div><div className="nowrap">{timeLabel(s)}</div></td>
-												<td><div>{actionLabel(s.startAction)}</div><div>{endAction}</div></td>
+												<td><div>{actionLines(s.startActions)}</div><div>{actionLines(s.endActions)}</div></td>
 												<td className="runs"><div>{runLabel(data?.nextRuns[s.id])}</div><div>{lastRun}</div></td>
 											</>
 										) : (
 											<>
 												<td>{dayLabel(s)}</td>
 												<td className="nowrap">{timeLabel(s)}</td>
-												<td>{actionLabel(s.startAction)}</td>
-												<td>{endAction}</td>
+												<td>{actionLines(s.startActions)}</td>
+												<td>{actionLines(s.endActions)}</td>
 												<td className="nowrap">{runLabel(data?.nextRuns[s.id])}</td>
 												<td className="nowrap">{lastRun}</td>
 											</>
