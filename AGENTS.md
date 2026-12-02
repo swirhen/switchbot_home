@@ -46,9 +46,9 @@
 ## 本番リリース
 
 - 配置先は `prod-checker` の `/home/swirhen/switchbot_home`、公開 URL は `https://swirhen.tv/switchbot_home/`。
-- SSH は `projects\config` を使う（`ssh -F ..\config -o BatchMode=yes prod-checker ...`）。
-- GitHub へプッシュした後、`ssh -F ..\config prod-checker "cd /home/swirhen/switchbot_home && git pull --ff-only && cd web && ./release.sh"` で更新・ビルド・API 再起動を行う。
-- 実行後、`ssh -F ..\config prod-checker "systemctl is-active switchbot-home-api.service switchbot-home-mcp.service"` ですべて `active` を確認する（`release.sh` は両方を再起動する）。
+- SSH は `~/.ssh/config` と `~/.ssh/` の鍵を使う（`ssh -o BatchMode=yes prod-checker ...`）。新しい環境では、projects 直下の `config` と鍵ファイルを `~/.ssh/` に置いてから使う。
+- GitHub へプッシュした後、`ssh prod-checker "cd /home/swirhen/switchbot_home && git pull --ff-only && cd web && ./release.sh"` で更新・ビルド・API 再起動を行う。
+- 実行後、`ssh prod-checker "systemctl is-active switchbot-home-api.service switchbot-home-mcp.service"` ですべて `active` を確認する（`release.sh` は両方を再起動する）。
 - 依存パッケージを変えた場合は、`release.sh` の前に `web/.venv/bin/pip install -r ../requirements.txt` も実行する。
 - `release.sh` は `VITE_BASE_PATH=/switchbot_home/` でビルドする。
 
